@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    @apply bg-[#FFF7EB] text-stone-900 antialiased;
+  }
+
+  code {
+    @apply rounded bg-[#F9F0E0] px-1.5 py-0.5 font-mono text-[0.85em] text-stone-800;
+  }
+}
