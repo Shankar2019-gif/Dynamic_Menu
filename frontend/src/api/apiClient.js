@@ -1,7 +1,19 @@
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
+
 const AUTH_TOKEN_KEYS = {
   user: 'shiwansh_user_token',
   admin: 'shiwansh_admin_token',
 };
+
+function resolveApiUrl(url) {
+  if (/^https?:\/\//i.test(url)) {
+    return url;
+  }
+  const normalizedPath = url.startsWith('/') ? url : `/${url}`;
+  return `${API_BASE_URL}${normalizedPath}`;
+}
 
 function resolveKey(scope) {
   return AUTH_TOKEN_KEYS[scope] || AUTH_TOKEN_KEYS.user;
@@ -45,7 +57,7 @@ export async function apiRequest(url, options = {}) {
     ...customHeaders,
   };
 
-  const response = await fetch(url, {
+  const response = await fetch(resolveApiUrl(url), {
     ...fetchOptions,
     headers,
   });

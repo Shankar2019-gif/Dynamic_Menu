@@ -11,9 +11,47 @@ const app = express();
 const PORT = Number(process.env.PORT) || 5000;
 const CORS_ORIGIN = process.env.CORS_ORIGIN || 'http://localhost:5173';
 
+function normalizeOrigin(origin) {
+  return origin.trim().replace(/\/+$/, '');
+}
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildCorsOriginValidator(rawOrigins) {
+  const matchers = rawOrigins
+    .split(',')
+    .map(normalizeOrigin)
+    .filter(Boolean)
+    .map((entry) => {
+      if (entry === '*') {
+        return () => true;
+      }
+      if (!entry.includes('*')) {
+        return (origin) => origin === entry;
+      }
+      const regex = new RegExp(
+        `^${entry.split('*').map(escapeRegex).join('[^./]*')}$`
+      );
+      return (origin) => regex.test(origin);
+    });
+
+  return (origin, callback) => {
+    if (!origin) {
+      return callback(null, true);
+    }
+    const normalized = normalizeOrigin(origin);
+    return callback(
+      null,
+      matchers.some((matches) => matches(normalized))
+    );
+  };
+}
+
 app.use(
   cors({
-    origin: CORS_ORIGIN.split(',').map((origin) => origin.trim()),
+    origin: buildCorsOriginValidator(CORS_ORIGIN),
   })
 );
 app.use(express.json());
