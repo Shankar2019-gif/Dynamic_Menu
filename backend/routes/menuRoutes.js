@@ -6,22 +6,22 @@ import {
   listMenus,
   updateMenu,
 } from '../controllers/menuController.js';
-import { authenticate, requireRole } from '../middleware/authMiddleware.js';
+import {
+  authenticate,
+  optionalAuthenticate,
+  requireRole,
+} from '../middleware/authMiddleware.js';
 
 const router = Router();
 
-// Public read endpoints so the User Portal Header loads active menus immediately.
-router.get('/', listMenus);
-router.get('/:id', getMenu);
+// Storefront reads active `user` menus when unauthenticated; authenticated roles read only their own portal.
+router.get('/', optionalAuthenticate, listMenus);
 
-// Admin & Super Admin only mutations.
-router.post('/', authenticate, requireRole('admin', 'superadmin'), createMenu);
-router.put('/:id', authenticate, requireRole('admin', 'superadmin'), updateMenu);
-router.delete(
-  '/:id',
-  authenticate,
-  requireRole('admin', 'superadmin'),
-  deleteMenu
-);
+// All single-item reads and mutations require an authenticated portal role.
+router.use(authenticate, requireRole('user', 'admin', 'superadmin'));
+router.get('/:id', getMenu);
+router.post('/', createMenu);
+router.put('/:id', updateMenu);
+router.delete('/:id', deleteMenu);
 
 export default router;

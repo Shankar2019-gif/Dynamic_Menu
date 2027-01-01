@@ -4,7 +4,13 @@ import express from 'express';
 import cors from 'cors';
 import menuRoutes from './routes/menuRoutes.js';
 import authRoutes from './routes/authRoutes.js';
-import { TABLE_NAME, USERS_TABLE_NAME } from './config/dynamodb.js';
+import rbacRoutes from './routes/rbacRoutes.js';
+import {
+  DEFAULT_AWS_REGION,
+  RBAC_TABLES,
+  TABLE_NAME,
+  USERS_TABLE_NAME,
+} from './config/dynamodb.js';
 import { seedPrivilegedAccounts } from './services/authService.js';
 
 const app = express();
@@ -61,14 +67,16 @@ app.get('/api/health', (_req, res) => {
     success: true,
     status: 'ok',
     service: 'dynamic-menu-backend',
-    region: process.env.AWS_REGION || 'ap-south-1',
+    region: DEFAULT_AWS_REGION,
     table: TABLE_NAME,
     usersTable: USERS_TABLE_NAME,
+    rbacTables: RBAC_TABLES,
   });
 });
 
 app.use('/api/menus', menuRoutes);
 app.use('/api/auth', authRoutes);
+app.use('/api/rbac', rbacRoutes);
 
 app.use((req, res) => {
   res.status(404).json({
@@ -88,6 +96,7 @@ app.use((err, _req, res, _next) => {
   if (err?.statusCode) {
     return res.status(err.statusCode).json({
       success: false,
+      ...(err.code ? { code: err.code } : {}),
       message: err.message,
     });
   }
@@ -100,7 +109,7 @@ app.use((err, _req, res, _next) => {
         : 'partition key "menuId" (String)';
     return res.status(503).json({
       success: false,
-      message: `DynamoDB table "${missingTable}" (${keyHint}) was not found in region "${process.env.AWS_REGION || 'ap-south-1'}". Create the table first or check your table env vars and AWS_REGION in backend/.env.`,
+      message: `DynamoDB table "${missingTable}" (${keyHint}) was not found in region "${DEFAULT_AWS_REGION}". Create the table first or check your table env vars and AWS_REGION in backend/.env.`,
     });
   }
 
@@ -145,7 +154,7 @@ if (isDirectRun) {
       })
       .catch((err) => {
         console.warn(
-          'Warning: could not auto-seed Admin/SuperAdmin accounts on startup:',
+          'Warning: could not auto-seed default portal accounts on startup:',
           err.message
         );
       });

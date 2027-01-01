@@ -3,32 +3,67 @@ import {
   DeleteCommand,
   GetCommand,
   PutCommand,
-  ScanCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 import { docClient, TABLE_NAME } from '../config/dynamodb.js';
+import { scanAllPages } from '../utils/dynamo.js';
+import { createHttpError } from '../utils/httpError.js';
+import { normalizeRoutePath } from '../utils/validation.js';
 
-/** Ensure every route path begins with a single leading slash. */
-export function normalizePath(rawPath) {
-  const trimmed = String(rawPath).trim();
-  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+export const VALID_PORTALS = ['user', 'admin', 'superadmin'];
+export { normalizeRoutePath as normalizePath };
+
+const RESERVED_PORTAL_PATHS = {
+  user: new Set(['/menus', '/dashboard']),
+  admin: new Set(['/menus', '/admin/menus']),
+  superadmin: new Set(['/menus', '/superadmin/menus']),
+};
+
+/** Resolve which portal owns a menu item (legacy items without `portal` belong to `user`). */
+export function resolveMenuPortal(item) {
+  return VALID_PORTALS.includes(item?.portal) ? item.portal : 'user';
 }
 
-function createNotFoundError(menuId) {
-  const err = new Error(`Menu item with id "${menuId}" was not found`);
-  err.statusCode = 404;
-  return err;
+export function normalizePortal(portal) {
+  const normalized = String(portal || '')
+    .trim()
+    .toLowerCase();
+  if (!VALID_PORTALS.includes(normalized)) {
+    throw createHttpError(
+      400,
+      `Portal must be one of: ${VALID_PORTALS.join(', ')}.`
+    );
+  }
+  return normalized;
 }
 
-function createValidationError(message) {
-  const err = new Error(message);
-  err.statusCode = 400;
-  return err;
+function validatePortalPath(normalizedPath, portal) {
+  const reserved = RESERVED_PORTAL_PATHS[portal];
+  if (reserved?.has(normalizedPath)) {
+    throw createHttpError(
+      400,
+      `Path "${normalizedPath}" is reserved for Menu Management.`
+    );
+  }
+
+  for (const otherPortal of VALID_PORTALS) {
+    if (otherPortal === portal || otherPortal === 'user') continue;
+    const prefix = `/${otherPortal}`;
+    if (
+      normalizedPath === prefix ||
+      normalizedPath.startsWith(`${prefix}/`)
+    ) {
+      throw createHttpError(
+        400,
+        `Paths starting with "${prefix}" are reserved for the ${otherPortal} portal.`
+      );
+    }
+  }
 }
 
 const FIELD_NORMALIZERS = {
   label: (val) => String(val).trim(),
-  path: (val) => normalizePath(val),
+  path: (val) => normalizeRoutePath(val),
   icon: (val) => (val ? String(val).trim() : 'circle'),
   order: (val) => Number(val),
   isActive: (val) => Boolean(val),
@@ -53,73 +88,7 @@ function isEffectivelyActive(item, byId) {
   return true;
 }
 
-async function validateParentAssignment(parentId, currentMenuId = null) {
-  const normalizedParentId = FIELD_NORMALIZERS.parentId(parentId);
-  if (!normalizedParentId) return null;
-
-  if (currentMenuId && normalizedParentId === currentMenuId) {
-    throw createValidationError('A menu item cannot be its own parent.');
-  }
-
-  const visited = new Set(currentMenuId ? [currentMenuId] : []);
-  let cursorId = normalizedParentId;
-
-  while (cursorId) {
-    if (visited.has(cursorId)) {
-      throw createValidationError(
-        'Invalid parent assignment: circular menu hierarchy is not allowed.'
-      );
-    }
-    visited.add(cursorId);
-
-    const ancestor = await getMenuById(cursorId);
-    if (!ancestor) {
-      throw createValidationError(
-        `Parent menu item "${normalizedParentId}" was not found.`
-      );
-    }
-    cursorId = ancestor.parentId || null;
-  }
-
-  return normalizedParentId;
-}
-
-/**
- * Fetch all menu items from DynamoDB, optionally filtering to active items
- * (excluding submenus whose parent is hidden), and sort deterministically by `order` ascending.
- */
-export async function getAllMenus({ activeOnly = false } = {}) {
-  const items = [];
-  let exclusiveStartKey;
-
-  do {
-    const response = await docClient.send(
-      new ScanCommand({
-        TableName: TABLE_NAME,
-        ExclusiveStartKey: exclusiveStartKey,
-      })
-    );
-    if (response.Items) {
-      items.push(...response.Items);
-    }
-    exclusiveStartKey = response.LastEvaluatedKey;
-  } while (exclusiveStartKey);
-
-  let filtered = items;
-  if (activeOnly) {
-    const byId = new Map(items.map((item) => [item.menuId, item]));
-    filtered = items.filter((item) => isEffectivelyActive(item, byId));
-  }
-
-  return filtered.sort(
-    (a, b) =>
-      Number(a.order ?? 0) - Number(b.order ?? 0) ||
-      String(a.label || '').localeCompare(String(b.label || ''))
-  );
-}
-
-/** Fetch a single menu item by its primary key (`menuId`). */
-export async function getMenuById(menuId) {
+async function fetchRawMenuById(menuId) {
   const response = await docClient.send(
     new GetCommand({
       TableName: TABLE_NAME,
@@ -129,15 +98,103 @@ export async function getMenuById(menuId) {
   return response.Item ?? null;
 }
 
-/** Create a new menu item in DynamoDB. */
-export async function createMenu(data) {
-  const normalizedParentId = await validateParentAssignment(data.parentId);
+async function validateParentAssignment(
+  parentId,
+  currentMenuId = null,
+  portal = 'user'
+) {
+  const normalizedParentId = FIELD_NORMALIZERS.parentId(parentId);
+  if (!normalizedParentId) return null;
+
+  if (currentMenuId && normalizedParentId === currentMenuId) {
+    throw createHttpError(400, 'A menu item cannot be its own parent.');
+  }
+
+  const visited = new Set(currentMenuId ? [currentMenuId] : []);
+  let cursorId = normalizedParentId;
+
+  while (cursorId) {
+    if (visited.has(cursorId)) {
+      throw createHttpError(
+        400,
+        'Invalid parent assignment: circular menu hierarchy is not allowed.'
+      );
+    }
+    visited.add(cursorId);
+
+    const ancestor = await fetchRawMenuById(cursorId);
+    if (!ancestor || resolveMenuPortal(ancestor) !== portal) {
+      throw createHttpError(
+        400,
+        `Parent menu item "${normalizedParentId}" was not found in this portal.`
+      );
+    }
+    cursorId = ancestor.parentId || null;
+  }
+
+  return normalizedParentId;
+}
+
+/**
+ * Fetch menu items from DynamoDB scoped strictly to `portal`, optionally filtering to
+ * active items (excluding submenus whose parent is hidden), sorted deterministically.
+ */
+export async function getAllMenus({ activeOnly = false, portal = null } = {}) {
+  const targetPortal = portal ? normalizePortal(portal) : null;
+  const items = await scanAllPages({ TableName: TABLE_NAME });
+
+  let filtered = targetPortal
+    ? items.filter((item) => resolveMenuPortal(item) === targetPortal)
+    : items;
+
+  if (activeOnly) {
+    const byId = new Map(filtered.map((item) => [item.menuId, item]));
+    filtered = filtered.filter((item) => isEffectivelyActive(item, byId));
+  }
+
+  return filtered.sort(
+    (a, b) =>
+      Number(a.order ?? 0) - Number(b.order ?? 0) ||
+      String(a.label || '').localeCompare(String(b.label || ''))
+  );
+}
+
+/** Fetch a single menu item by `menuId`, enforcing portal ownership when `portal` is given. */
+export async function getMenuById(menuId, portal = null) {
+  const item = await fetchRawMenuById(menuId);
+  if (!item) return null;
+
+  if (portal !== null) {
+    const targetPortal = normalizePortal(portal);
+    if (resolveMenuPortal(item) !== targetPortal) {
+      throw createHttpError(
+        403,
+        'Access denied. This menu item belongs to another portal.'
+      );
+    }
+  }
+
+  return item;
+}
+
+/** Create a new menu item strictly inside `portal`. */
+export async function createMenu(data, portal) {
+  const targetPortal = normalizePortal(portal);
+  const normalizedPath = FIELD_NORMALIZERS.path(data.path);
+  validatePortalPath(normalizedPath, targetPortal);
+
+  const normalizedParentId = await validateParentAssignment(
+    data.parentId,
+    null,
+    targetPortal
+  );
   const now = new Date().toISOString();
 
   const item = {
     menuId: randomUUID(),
+    portal: targetPortal,
     label: FIELD_NORMALIZERS.label(data.label),
-    path: FIELD_NORMALIZERS.path(data.path),
+    path: normalizedPath,
     icon: FIELD_NORMALIZERS.icon(data.icon),
     order: data.order !== undefined ? Number(data.order) : 0,
     isActive: data.isActive !== undefined ? Boolean(data.isActive) : true,
@@ -158,12 +215,27 @@ export async function createMenu(data) {
 }
 
 /**
- * Partially update an existing menu item.
+ * Partially update an existing menu item after verifying portal ownership.
  * Uses ExpressionAttributeNames so DynamoDB reserved words like `order` and `path` work safely.
  */
-export async function updateMenu(menuId, updates) {
+export async function updateMenu(menuId, updates, portal) {
+  const targetPortal = normalizePortal(portal);
+  const existing = await fetchRawMenuById(menuId);
+  if (!existing) {
+    throw createHttpError(404, `Menu item with id "${menuId}" was not found`);
+  }
+  if (resolveMenuPortal(existing) !== targetPortal) {
+    throw createHttpError(
+      403,
+      'Access denied. You can only modify menus belonging to your own portal.'
+    );
+  }
+
+  if (updates.path !== undefined) {
+    validatePortalPath(normalizeRoutePath(updates.path), targetPortal);
+  }
   if (updates.parentId !== undefined) {
-    await validateParentAssignment(updates.parentId, menuId);
+    await validateParentAssignment(updates.parentId, menuId, targetPortal);
   }
 
   const setExpressions = [];
@@ -179,6 +251,10 @@ export async function updateMenu(menuId, updates) {
       expressionAttributeValues[valueKey] = normalize(updates[field]);
     }
   }
+
+  setExpressions.push('#portal = :portal');
+  expressionAttributeNames['#portal'] = 'portal';
+  expressionAttributeValues[':portal'] = targetPortal;
 
   setExpressions.push('#updatedAt = :updatedAt');
   expressionAttributeNames['#updatedAt'] = 'updatedAt';
@@ -199,17 +275,29 @@ export async function updateMenu(menuId, updates) {
     return response.Attributes;
   } catch (err) {
     if (err?.name === 'ConditionalCheckFailedException') {
-      throw createNotFoundError(menuId);
+      throw createHttpError(404, `Menu item with id "${menuId}" was not found`);
     }
     throw err;
   }
 }
 
 /**
- * Delete a menu item by ID and promote any direct child submenus to top-level (`parentId: null`)
- * so submenus are preserved and can be reassigned under another menu ID later.
+ * Delete a menu item by ID within `portal` and promote any direct child submenus
+ * in the same portal to top-level (`parentId: null`).
  */
-export async function deleteMenu(menuId) {
+export async function deleteMenu(menuId, portal) {
+  const targetPortal = normalizePortal(portal);
+  const existing = await fetchRawMenuById(menuId);
+  if (!existing) {
+    throw createHttpError(404, `Menu item with id "${menuId}" was not found`);
+  }
+  if (resolveMenuPortal(existing) !== targetPortal) {
+    throw createHttpError(
+      403,
+      'Access denied. You can only delete menus belonging to your own portal.'
+    );
+  }
+
   let deleted;
   try {
     const response = await docClient.send(
@@ -223,17 +311,22 @@ export async function deleteMenu(menuId) {
     deleted = response.Attributes;
   } catch (err) {
     if (err?.name === 'ConditionalCheckFailedException') {
-      throw createNotFoundError(menuId);
+      throw createHttpError(404, `Menu item with id "${menuId}" was not found`);
     }
     throw err;
   }
 
-  const allMenus = await getAllMenus({ activeOnly: false });
-  const children = allMenus.filter((item) => item.parentId === menuId);
+  const portalMenus = await getAllMenus({
+    activeOnly: false,
+    portal: targetPortal,
+  });
+  const children = portalMenus.filter((item) => item.parentId === menuId);
 
   if (children.length > 0) {
     await Promise.all(
-      children.map((child) => updateMenu(child.menuId, { parentId: null }))
+      children.map((child) =>
+        updateMenu(child.menuId, { parentId: null }, targetPortal)
+      )
     );
   }
 

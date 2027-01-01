@@ -1,114 +1,400 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { useOutletContext } from 'react-router-dom';
-import { createMenu, deleteMenu, updateMenu } from '../api/menuApi.js';
-import { ICON_OPTIONS } from '../components/MenuIcon.jsx';
-import { flattenMenuTree } from '../utils/menuTree.js';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  createRbacMenu,
+  deactivateRbacMenu,
+  deleteRbacMenu,
+  fetchRbacMenus,
+  fetchRolePermissionsMatrix,
+  fetchRoles,
+  updateRbacMenu,
+  updateRolePermissionsMatrix,
+} from '../api/rbacApi.js';
+import AlertMessage from '../components/AlertMessage.jsx';
+import PermissionGuard from '../components/PermissionGuard.jsx';
+import { useAuth } from '../context/AuthContext.jsx';
+import {
+  flattenRbacMenuTree,
+  getEffectiveMenuSortOrder,
+  getRoleVisibleMenuIdSet,
+  ROOT_PARENT_ID,
+} from '../utils/menuTree.js';
+import MenuCatalogueTable from './MenuCatalogueTable.jsx';
+import MenuFormPanel from './MenuFormPanel.jsx';
 
-const STARTER_MENUS = [
-  {
-    label: 'Home',
-    path: '/',
-    icon: 'dashboard',
-    order: 1,
-    isActive: true,
-    parentId: null,
-  },
-];
+const SUPER_ADMIN_ROLE_ID = 'role-super-admin';
+const PROTECTED_SUPER_ADMIN_MENU_KEYS = new Set([
+  'administration.users',
+  'administration.roles',
+  'administration.menus',
+  'administration.permissions',
+  'administration.audit-logs',
+]);
+const PROTECTED_DELETE_MENU_KEYS = new Set([
+  'dashboard',
+  'administration',
+  ...PROTECTED_SUPER_ADMIN_MENU_KEYS,
+]);
 
-function getNextOrderForParent(menus, parentId) {
-  const targetParent = parentId || '';
-  const siblings = menus.filter((m) => (m.parentId || '') === targetParent);
-  if (!siblings.length) return 1;
-  return Math.max(...siblings.map((m) => Number(m.order) || 0)) + 1;
+function isAdministrationMenu(menuKey = '') {
+  return (
+    menuKey === 'administration' ||
+    String(menuKey).startsWith('administration.')
+  );
 }
 
-export default function MenuManagement() {
-  const { menus, loading, refreshing, refreshMenus, theme } =
-    useOutletContext();
+function getNextSortOrder(menus, parentId, roleId = null, roleMatrices = {}) {
+  const targetParent = parentId || ROOT_PARENT_ID;
+  let siblings = menus.filter(
+    (m) => (m.parentId || ROOT_PARENT_ID) === targetParent
+  );
+  if (roleId) {
+    const visibleSet = getRoleVisibleMenuIdSet(menus, roleMatrices[roleId] || {});
+    siblings = siblings.filter((m) => visibleSet.has(m.menuId));
+    if (!siblings.length) return 1;
+    return (
+      Math.max(...siblings.map((m) => getEffectiveMenuSortOrder(m, roleId) || 0)) +
+      1
+    );
+  }
+  if (!siblings.length) return 1;
+  return Math.max(...siblings.map((m) => Number(m.sortOrder) || 0)) + 1;
+}
+
+function suggestSlugAndRoute(menus, rawName, parentId) {
+  const slug = rawName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!slug) return { menuKey: '', route: '' };
+
+  const parent = menus.find((m) => m.menuId === parentId);
+  if (parent && parentId !== ROOT_PARENT_ID) {
+    const cleanParentRoute =
+      parent.route === '/' ? '' : parent.route.replace(/\/+$/, '');
+    return {
+      menuKey: `${parent.menuKey}.${slug}`,
+      route: `${cleanParentRoute}/${slug}`,
+    };
+  }
+  return { menuKey: slug, route: `/${slug}` };
+}
+
+function MenuManagementContent() {
+  const { can, isSuperAdmin, refreshAuthorization } = useAuth();
+  const canCreate = can('administration.menus', 'create');
+  const canEdit = can('administration.menus', 'edit');
+  const canDelete = can('administration.menus', 'delete');
+  const canViewMatrix = can('administration.permissions', 'view');
+  const canEditMatrix = can('administration.permissions', 'edit');
+
+  const [menus, setMenus] = useState([]);
+  const [roles, setRoles] = useState([]);
+  const [roleMatrices, setRoleMatrices] = useState({});
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [feedback, setFeedback] = useState(null);
+  const [searchTerm, setSearchTerm] = useState('');
 
   const [editingId, setEditingId] = useState(null);
+  const [selectedRoleIds, setSelectedRoleIds] = useState([SUPER_ADMIN_ROLE_ID]);
+  const [roleSortOrders, setRoleSortOrders] = useState({
+    [SUPER_ADMIN_ROLE_ID]: 1,
+  });
+  const [navPreviewRoleId, setNavPreviewRoleId] = useState('ALL');
   const [formState, setFormState] = useState({
-    label: '',
-    path: '',
+    name: '',
+    menuKey: '',
+    route: '',
+    parentId: ROOT_PARENT_ID,
     icon: 'circle',
-    order: 1,
+    sortOrder: 1,
     isActive: true,
-    parentId: '',
+    autoGrantSuperAdmin: true,
   });
   const [submitting, setSubmitting] = useState(false);
   const [busyId, setBusyId] = useState(null);
-  const [feedback, setFeedback] = useState(null);
-  const labelInputRef = useRef(null);
+  const nameInputRef = useRef(null);
+  const sortOrderTouchedRef = useRef(false);
+  const roleOrderTouchedRef = useRef(new Set());
 
-  const hierarchicalRows = useMemo(() => flattenMenuTree(menus), [menus]);
+  const loadMenus = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const items = await fetchRbacMenus();
+      setMenus(items);
 
-  // Top-level menus available to act as parent menus in the header.
+      if (canViewMatrix) {
+        const rolesList = await fetchRoles();
+        setRoles(rolesList);
+        const matrixEntries = await Promise.all(
+          rolesList.map(async (role) => {
+            try {
+              const res = await fetchRolePermissionsMatrix(role.roleId);
+              return [role.roleId, res.matrix || {}];
+            } catch {
+              return [role.roleId, {}];
+            }
+          })
+        );
+        setRoleMatrices(Object.fromEntries(matrixEntries));
+      }
+      return items;
+    } catch (err) {
+      setError(err.message);
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }, [canViewMatrix]);
+
+  useEffect(() => {
+    loadMenus();
+  }, [loadMenus]);
+
+  useEffect(() => {
+    if (editingId || sortOrderTouchedRef.current) return;
+    const nextGlobal = getNextSortOrder(menus, formState.parentId);
+    setFormState((prev) => ({ ...prev, sortOrder: nextGlobal }));
+    setRoleSortOrders((prev) => {
+      const next = { ...prev };
+      for (const roleId of selectedRoleIds) {
+        if (!roleOrderTouchedRef.current.has(roleId)) {
+          next[roleId] = getNextSortOrder(
+            menus,
+            formState.parentId,
+            roleId,
+            roleMatrices
+          );
+        }
+      }
+      return next;
+    });
+  }, [menus, roleMatrices, selectedRoleIds, editingId, formState.parentId]);
+
+  const activeRoles = useMemo(
+    () => roles.filter((r) => (r.status || 'ACTIVE') === 'ACTIVE'),
+    [roles]
+  );
+
+  const visibleMenuIdsByRole = useMemo(() => {
+    const map = {};
+    for (const role of roles) {
+      map[role.roleId] = getRoleVisibleMenuIdSet(
+        menus,
+        roleMatrices[role.roleId] || {}
+      );
+    }
+    return map;
+  }, [menus, roles, roleMatrices]);
+
+  const roleVisibilityByMenuId = useMemo(() => {
+    const map = {};
+    for (const role of roles) {
+      const matrix = roleMatrices[role.roleId] || {};
+      for (const [menuId, perms] of Object.entries(matrix)) {
+        if (Array.isArray(perms) && perms.includes('view')) {
+          if (!map[menuId]) map[menuId] = [];
+          map[menuId].push(role);
+        }
+      }
+    }
+    return map;
+  }, [roles, roleMatrices]);
+
+  const hierarchicalRows = useMemo(() => {
+    if (navPreviewRoleId !== 'ALL') {
+      const visibleSet = visibleMenuIdsByRole[navPreviewRoleId];
+      const roleFiltered = visibleSet
+        ? menus.filter((m) => visibleSet.has(m.menuId))
+        : menus;
+      return flattenRbacMenuTree(roleFiltered, navPreviewRoleId);
+    }
+    return flattenRbacMenuTree(menus);
+  }, [menus, navPreviewRoleId, visibleMenuIdsByRole]);
+
+  const filteredRows = useMemo(() => {
+    const base = isSuperAdmin
+      ? hierarchicalRows
+      : hierarchicalRows.filter((item) => !isAdministrationMenu(item.menuKey));
+
+    const q = searchTerm.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter(
+      (item) =>
+        item.name.toLowerCase().includes(q) ||
+        item.menuKey.toLowerCase().includes(q) ||
+        item.route.toLowerCase().includes(q)
+    );
+  }, [hierarchicalRows, isSuperAdmin, searchTerm]);
+
   const parentOptions = useMemo(
     () =>
       hierarchicalRows.filter(
-        (item) => !item.parentId && item.menuId !== editingId
+        (item) =>
+          item.menuId !== editingId &&
+          item.depth < 2 &&
+          (isSuperAdmin || !isAdministrationMenu(item.menuKey))
       ),
-    [hierarchicalRows, editingId]
-  );
-
-  const editingRow = useMemo(
-    () => hierarchicalRows.find((item) => item.menuId === editingId) || null,
-    [hierarchicalRows, editingId]
+    [hierarchicalRows, editingId, isSuperAdmin]
   );
 
   const selectedParent = useMemo(
-    () =>
-      menus.find((item) => item.menuId === formState.parentId) || null,
+    () => menus.find((m) => m.menuId === formState.parentId) || null,
     [menus, formState.parentId]
   );
 
-  useEffect(() => {
-    if (!editingId) {
-      setFormState((prev) => ({
-        ...prev,
-        order: getNextOrderForParent(menus, prev.parentId),
-      }));
-    }
-  }, [menus, editingId, formState.parentId]);
-
-  function resetForm() {
+  function resetForm(nextParentId = ROOT_PARENT_ID, latestMenus = menus) {
+    sortOrderTouchedRef.current = false;
+    roleOrderTouchedRef.current = new Set();
     setEditingId(null);
-    setFormState({
-      label: '',
-      path: '',
-      icon: 'circle',
-      order: getNextOrderForParent(menus, ''),
-      isActive: true,
-      parentId: '',
+    setSelectedRoleIds([SUPER_ADMIN_ROLE_ID]);
+    const targetMenus = latestMenus || menus;
+    setRoleSortOrders({
+      [SUPER_ADMIN_ROLE_ID]: getNextSortOrder(
+        targetMenus,
+        nextParentId,
+        SUPER_ADMIN_ROLE_ID,
+        roleMatrices
+      ),
     });
+    setFormState({
+      name: '',
+      menuKey: '',
+      route: '',
+      parentId: nextParentId,
+      icon: 'circle',
+      sortOrder: getNextSortOrder(targetMenus, nextParentId),
+      isActive: true,
+      autoGrantSuperAdmin: true,
+    });
+  }
+
+  function focusNameField() {
+    nameInputRef.current?.focus();
+    nameInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 
   function startEdit(item) {
     setFeedback(null);
+    sortOrderTouchedRef.current = true;
     setEditingId(item.menuId);
+    const visibleRoles = (roleVisibilityByMenuId[item.menuId] || []).map(
+      (r) => r.roleId
+    );
+    roleOrderTouchedRef.current = new Set(visibleRoles);
+    const initialRoleOrders = {};
+    for (const roleId of visibleRoles) {
+      initialRoleOrders[roleId] = getEffectiveMenuSortOrder(item, roleId);
+    }
+    setSelectedRoleIds(visibleRoles);
+    setRoleSortOrders(initialRoleOrders);
     setFormState({
-      label: item.label,
-      path: item.path,
+      name: item.name,
+      menuKey: item.menuKey,
+      route: item.route,
+      parentId: item.parentId || ROOT_PARENT_ID,
       icon: item.icon || 'circle',
-      order: Number(item.order ?? 0),
+      sortOrder: Number(item.sortOrder ?? 1),
       isActive: item.isActive !== false,
-      parentId: item.parentId || '',
+      autoGrantSuperAdmin: visibleRoles.includes(SUPER_ADMIN_ROLE_ID),
     });
-    labelInputRef.current?.focus();
+    focusNameField();
   }
 
   function startAddSubmenu(parentItem) {
     setFeedback(null);
+    sortOrderTouchedRef.current = false;
+    roleOrderTouchedRef.current = new Set();
     setEditingId(null);
+    const parentRoles = (roleVisibilityByMenuId[parentItem.menuId] || []).map(
+      (r) => r.roleId
+    );
+    const nextSelected =
+      parentRoles.length > 0 ? parentRoles : [SUPER_ADMIN_ROLE_ID];
+    const nextRoleOrders = {};
+    for (const roleId of nextSelected) {
+      nextRoleOrders[roleId] = getNextSortOrder(
+        menus,
+        parentItem.menuId,
+        roleId,
+        roleMatrices
+      );
+    }
+    setSelectedRoleIds(nextSelected);
+    setRoleSortOrders(nextRoleOrders);
     setFormState({
-      label: '',
-      path: '',
-      icon: 'circle',
-      order: getNextOrderForParent(menus, parentItem.menuId),
-      isActive: true,
+      name: '',
+      menuKey: `${parentItem.menuKey}.`,
+      route: `${parentItem.route === '/' ? '' : parentItem.route}/`,
       parentId: parentItem.menuId,
+      icon: 'circle',
+      sortOrder: getNextSortOrder(menus, parentItem.menuId),
+      isActive: true,
+      autoGrantSuperAdmin: true,
     });
-    labelInputRef.current?.focus();
+    focusNameField();
+  }
+
+  function toggleRoleSelection(roleId) {
+    setSelectedRoleIds((prev) => {
+      const exists = prev.includes(roleId);
+      const next = exists ? prev.filter((id) => id !== roleId) : [...prev, roleId];
+      if (!exists) {
+        const defaultOrder = sortOrderTouchedRef.current
+          ? Number(formState.sortOrder) || 1
+          : getNextSortOrder(menus, formState.parentId, roleId, roleMatrices);
+        setRoleSortOrders((orders) => ({ ...orders, [roleId]: defaultOrder }));
+      } else {
+        roleOrderTouchedRef.current.delete(roleId);
+      }
+      return next;
+    });
+  }
+
+  function handleRoleOrderChange(roleId, rawValue) {
+    roleOrderTouchedRef.current.add(roleId);
+    setRoleSortOrders((prev) => ({ ...prev, [roleId]: rawValue }));
+    if (
+      selectedRoleIds.length === 1 &&
+      selectedRoleIds[0] === roleId &&
+      !sortOrderTouchedRef.current
+    ) {
+      setFormState((prev) => ({ ...prev, sortOrder: rawValue }));
+    }
+  }
+
+  async function syncRoleVisibilityForMenu(
+    menuId,
+    targetRoleIds,
+    skipSuperAdminAutoGranted
+  ) {
+    if (!canEditMatrix || activeRoles.length === 0) return;
+
+    const targetSet = new Set(targetRoleIds);
+    for (const role of activeRoles) {
+      if (skipSuperAdminAutoGranted && role.roleId === SUPER_ADMIN_ROLE_ID) {
+        continue;
+      }
+
+      const currentMatrix = { ...(roleMatrices[role.roleId] || {}) };
+      const currentPerms = Array.isArray(currentMatrix[menuId])
+        ? [...currentMatrix[menuId]]
+        : [];
+      const currentlyHasView = currentPerms.includes('view');
+      const shouldHaveView = targetSet.has(role.roleId);
+      if (currentlyHasView === shouldHaveView) continue;
+
+      if (shouldHaveView) {
+        currentMatrix[menuId] = Array.from(new Set(['view', ...currentPerms])).sort();
+      } else {
+        delete currentMatrix[menuId];
+      }
+
+      await updateRolePermissionsMatrix(role.roleId, { matrix: currentMatrix });
+    }
   }
 
   async function handleSubmit(e) {
@@ -117,30 +403,65 @@ export default function MenuManagement() {
     setFeedback(null);
 
     try {
-      const payload = {
-        label: formState.label.trim(),
-        path: formState.path.trim(),
+      const payloadRoleOrders = {};
+      if (canEditMatrix && activeRoles.length > 0) {
+        for (const roleId of selectedRoleIds) {
+          const val = Number(roleSortOrders[roleId] ?? formState.sortOrder);
+          payloadRoleOrders[roleId] = Number.isFinite(val) && val >= 1 ? val : 1;
+        }
+      }
+
+      const basePayload = {
+        name: formState.name.trim(),
+        menuKey: formState.menuKey.trim(),
+        route: formState.route.trim(),
+        parentId: formState.parentId || ROOT_PARENT_ID,
         icon: formState.icon,
-        order: Number(formState.order),
-        isActive: Boolean(formState.isActive),
-        parentId: formState.parentId ? formState.parentId : null,
+        sortOrder: Number(formState.sortOrder),
+        ...(canEditMatrix && activeRoles.length > 0
+          ? { roleSortOrders: payloadRoleOrders }
+          : {}),
       };
 
       if (editingId) {
-        await updateMenu(editingId, payload);
-        setFeedback({ type: 'info', text: `Updated "${payload.label}".` });
-      } else {
-        await createMenu(payload);
+        const res = await updateRbacMenu(editingId, {
+          ...basePayload,
+          ...(isSuperAdmin ? { isActive: Boolean(formState.isActive) } : {}),
+        });
+        await syncRoleVisibilityForMenu(editingId, selectedRoleIds, false);
         setFeedback({
-          type: 'info',
-          text: payload.parentId && selectedParent
-            ? `Added submenu "${payload.label}" under "${selectedParent.label}".`
-            : `Added "${payload.label}".`,
+          type: 'success',
+          text: res.message || `Updated "${formState.name}" successfully.`,
+        });
+      } else {
+        const includeSuperAdmin = isSuperAdmin
+          ? selectedRoleIds.includes(SUPER_ADMIN_ROLE_ID) &&
+            formState.autoGrantSuperAdmin
+          : true;
+        const res = await createRbacMenu({
+          ...basePayload,
+          isActive: isSuperAdmin ? Boolean(formState.isActive) : true,
+          autoGrantSuperAdmin: includeSuperAdmin,
+        });
+        const createdMenuId = res.data?.menuId;
+        if (createdMenuId && canEditMatrix) {
+          await syncRoleVisibilityForMenu(
+            createdMenuId,
+            selectedRoleIds,
+            includeSuperAdmin
+          );
+        }
+        setFeedback({
+          type: 'success',
+          text:
+            res.message ||
+            `Created "${formState.name}" and added it to your navigation.`,
         });
       }
 
-      resetForm();
-      await refreshMenus();
+      const latestMenus = await loadMenus();
+      resetForm(ROOT_PARENT_ID, latestMenus);
+      await refreshAuthorization({ silent: true, force: true });
     } catch (err) {
       setFeedback({ type: 'error', text: err.message });
     } finally {
@@ -149,11 +470,22 @@ export default function MenuManagement() {
   }
 
   async function handleToggleActive(item) {
+    if (!isSuperAdmin) return;
     setBusyId(item.menuId);
     setFeedback(null);
     try {
-      await updateMenu(item.menuId, { isActive: item.isActive === false });
-      await refreshMenus();
+      const nextActive = item.isActive === false;
+      const res = nextActive
+        ? await updateRbacMenu(item.menuId, { isActive: true })
+        : await deactivateRbacMenu(item.menuId);
+      setFeedback({
+        type: 'success',
+        text:
+          res.message ||
+          `${item.name} is now ${nextActive ? 'Active' : 'Inactive'}.`,
+      });
+      await loadMenus();
+      await refreshAuthorization({ silent: true, force: true });
     } catch (err) {
       setFeedback({ type: 'error', text: err.message });
     } finally {
@@ -162,25 +494,29 @@ export default function MenuManagement() {
   }
 
   async function handleDelete(item) {
+    if (!isSuperAdmin || !canDelete) return;
+    if (PROTECTED_DELETE_MENU_KEYS.has(item.menuKey)) return;
+
     const confirmMessage =
       item.childCount > 0
-        ? `Delete "${item.label}"? Its ${item.childCount} submenu(s) will move to the top level.`
-        : `Delete menu item "${item.label}"?`;
+        ? `Delete "${item.name}"? Its ${item.childCount} submenu(s) will move up and its role permissions will be removed.`
+        : `Delete menu "${item.name}" (${item.menuKey})? This action cannot be undone.`;
 
     if (!window.confirm(confirmMessage)) return;
 
     setBusyId(item.menuId);
     setFeedback(null);
     try {
-      const res = await deleteMenu(item.menuId);
+      const res = await deleteRbacMenu(item.menuId);
+      const latestMenus = await loadMenus();
       if (editingId === item.menuId) {
-        resetForm();
+        resetForm(ROOT_PARENT_ID, latestMenus);
       }
+      await refreshAuthorization({ silent: true, force: true });
       setFeedback({
-        type: 'info',
-        text: res.message || `Deleted "${item.label}".`,
+        type: 'success',
+        text: res.message || `Deleted "${item.name}" successfully.`,
       });
-      await refreshMenus();
     } catch (err) {
       setFeedback({ type: 'error', text: err.message });
     } finally {
@@ -188,372 +524,157 @@ export default function MenuManagement() {
     }
   }
 
-  async function handleSeedStarterMenus() {
-    setSubmitting(true);
-    setFeedback(null);
-    try {
-      for (const item of STARTER_MENUS) {
-        await createMenu(item);
-      }
-      setFeedback({
-        type: 'info',
-        text: 'Default Home menu added.',
-      });
-      await refreshMenus();
-    } catch (err) {
-      setFeedback({ type: 'error', text: err.message });
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  const editingHasChildren = Boolean(editingRow && editingRow.childCount > 0);
-  const formHeading = editingId
-    ? `Edit "${editingRow?.label || 'Navigation Link'}"`
-    : selectedParent
-      ? `Add Submenu under "${selectedParent.label}"`
-      : 'Add Navigation Link';
+  const showForm = editingId ? canEdit : canCreate;
 
   return (
-    <div className="space-y-5">
-      {feedback && (
-        <div
-          className={`rounded-xl border px-4 py-3 text-sm ${
-            feedback.type === 'error'
-              ? 'border-red-200 bg-red-50 text-red-700'
-              : 'border-[#A2AB73] bg-[#F9F0E0] text-stone-900'
-          }`}
-        >
-          {feedback.text}
-        </div>
-      )}
-
-      <div className="rounded-2xl border border-stone-200 bg-white p-6 shadow-xs">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-base font-bold text-stone-900">{formHeading}</h3>
-          {selectedParent && !editingId && (
-            <span className="rounded-full border border-[#8e9760] bg-[#A2AB73]/25 px-3 py-0.5 text-xs font-semibold text-stone-900">
-              Parent ID: <code>{selectedParent.menuId}</code>
-            </span>
-          )}
-        </div>
-
-        <form onSubmit={handleSubmit}>
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 lg:items-end">
-            <div>
-              <label
-                htmlFor="menu-label"
-                className="mb-1 block text-xs font-semibold text-stone-700"
-              >
-                Label
-              </label>
-              <input
-                ref={labelInputRef}
-                id="menu-label"
-                type="text"
-                required
-                placeholder={
-                  formState.parentId ? 'e.g. Web Development' : 'e.g. Services'
-                }
-                value={formState.label}
-                onChange={(e) =>
-                  setFormState({ ...formState, label: e.target.value })
-                }
-                className={`w-full rounded-lg border border-stone-300 px-3 py-2 text-sm text-stone-900 outline-none ${theme.inputFocusClass}`}
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="menu-path"
-                className="mb-1 block text-xs font-semibold text-stone-700"
-              >
-                Route Path
-              </label>
-              <input
-                id="menu-path"
-                type="text"
-                required
-                placeholder={
-                  formState.parentId
-                    ? 'e.g. /services/web-development'
-                    : 'e.g. /services'
-                }
-                value={formState.path}
-                onChange={(e) =>
-                  setFormState({ ...formState, path: e.target.value })
-                }
-                className={`w-full rounded-lg border border-stone-300 px-3 py-2 text-sm text-stone-900 outline-none ${theme.inputFocusClass}`}
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="menu-parent"
-                className="mb-1 block text-xs font-semibold text-stone-700"
-              >
-                Parent Menu
-              </label>
-              <select
-                id="menu-parent"
-                disabled={editingHasChildren}
-                value={formState.parentId}
-                onChange={(e) =>
-                  setFormState({ ...formState, parentId: e.target.value })
-                }
-                className={`w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 outline-none disabled:bg-stone-100 disabled:text-stone-500 ${theme.inputFocusClass}`}
-              >
-                <option value="">None (Top-level Header Menu)</option>
-                {parentOptions.map((option) => (
-                  <option key={option.menuId} value={option.menuId}>
-                    {option.label} ({option.path})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label
-                htmlFor="menu-icon"
-                className="mb-1 block text-xs font-semibold text-stone-700"
-              >
-                Icon
-              </label>
-              <select
-                id="menu-icon"
-                value={formState.icon}
-                onChange={(e) =>
-                  setFormState({ ...formState, icon: e.target.value })
-                }
-                className={`w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 outline-none ${theme.inputFocusClass}`}
-              >
-                {ICON_OPTIONS.map((icon) => (
-                  <option key={icon} value={icon}>
-                    {icon}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label
-                htmlFor="menu-order"
-                className="mb-1 block text-xs font-semibold text-stone-700"
-              >
-                Order
-              </label>
-              <input
-                id="menu-order"
-                type="number"
-                required
-                value={formState.order}
-                onChange={(e) =>
-                  setFormState({ ...formState, order: e.target.value })
-                }
-                className={`w-full rounded-lg border border-stone-300 px-3 py-2 text-sm text-stone-900 outline-none ${theme.inputFocusClass}`}
-              />
-            </div>
-
-            <label className="flex cursor-pointer items-center gap-2 pb-2 text-sm font-medium text-stone-700">
-              <input
-                type="checkbox"
-                checked={formState.isActive}
-                onChange={(e) =>
-                  setFormState({ ...formState, isActive: e.target.checked })
-                }
-                className={`h-4 w-4 ${theme.accentCheckboxClass}`}
-              />
-              Active in Header
-            </label>
+    <div className="space-y-6">
+      <div className="epfo-surface grid gap-3 rounded-2xl border border-indigo-200/80 bg-white p-4 shadow-xs md:grid-cols-3">
+        <div className="rounded-xl bg-[#F4F6FC] p-3">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-[#312E81]">
+            1. Add Header Menu or Submenu
           </div>
-
-          {editingHasChildren && (
-            <p className="mt-2.5 text-xs text-stone-500">
-              This menu currently has submenus. Move or remove its submenus
-              before placing it under another menu.
-            </p>
-          )}
-
-          <div className="mt-4 flex flex-wrap gap-2.5">
-            <button
-              type="submit"
-              disabled={submitting}
-              className={`rounded-lg px-4 py-2 text-sm font-semibold transition disabled:opacity-60 ${theme.primaryBtnClass}`}
-            >
-              {submitting
-                ? 'Saving...'
-                : editingId
-                  ? 'Save Changes'
-                  : formState.parentId
-                    ? 'Add Submenu'
-                    : 'Add Menu Item'}
-            </button>
-
-            {(editingId || formState.parentId) && (
-              <button
-                type="button"
-                onClick={resetForm}
-                disabled={submitting}
-                className={`rounded-lg px-4 py-2 text-sm font-semibold transition disabled:opacity-60 ${theme.secondaryBtnClass}`}
-              >
-                Cancel
-              </button>
-            )}
-
-            {menus.length === 0 && !loading && (
-              <button
-                type="button"
-                onClick={handleSeedStarterMenus}
-                disabled={submitting}
-                className={`rounded-lg px-4 py-2 text-sm font-semibold transition disabled:opacity-60 ${theme.secondaryBtnClass}`}
-              >
-                Load Default Home Link
-              </button>
-            )}
+          <p className="mt-1 text-xs text-slate-600">
+            Select <code>ROOT</code> for a top-level header item, or pick a parent / click{' '}
+            <strong>+ Submenu</strong> on any row to add a submenu.
+          </p>
+        </div>
+        <div className="rounded-xl bg-[#F4F6FC] p-3">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-[#312E81]">
+            2. Edit Existing Header &amp; Submenus
           </div>
-        </form>
+          <p className="mt-1 text-xs text-slate-600">
+            Click <strong>Edit</strong> on any menu or submenu row to rename it, change its route/icon, or adjust its sort order.
+          </p>
+        </div>
+        <div className="rounded-xl bg-[#F4F6FC] p-3">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-[#312E81]">
+            {isSuperAdmin ? '3. Role Visibility & Matrix' : '3. Instant Portal Sync'}
+          </div>
+          <p className="mt-1 text-xs text-slate-600">
+            {isSuperAdmin ? (
+              <>
+                Choose which sides see each menu below, or fine-tune permissions in{' '}
+                <Link to="/admin/permissions" className="font-semibold text-[#312E81] underline">
+                  Permission Management &rarr;
+                </Link>
+              </>
+            ) : (
+              'Every header menu item or submenu you add is automatically added to your navigation bar and sidebar.'
+            )}
+          </p>
+        </div>
       </div>
 
-      <div className="rounded-2xl border border-stone-200 bg-white p-6 shadow-xs">
-        <div className="mb-4 flex items-center justify-between gap-4">
-          <h3 className="text-base font-bold text-stone-900">
-            Navigation Links ({menus.length})
-          </h3>
-          <button
-            type="button"
-            onClick={refreshMenus}
-            disabled={loading || refreshing}
-            className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition disabled:opacity-60 ${theme.secondaryBtnClass}`}
-          >
-            {loading || refreshing ? 'Refreshing...' : 'Refresh'}
-          </button>
-        </div>
+      <div className="grid gap-6 xl:grid-cols-12">
+        {showForm && (
+          <div className="xl:col-span-4">
+            <MenuFormPanel
+              editingId={editingId}
+              selectedParent={selectedParent}
+              isSuperAdmin={isSuperAdmin}
+              canEditMatrix={canEditMatrix}
+              activeRoles={activeRoles}
+              menus={menus}
+              roleMatrices={roleMatrices}
+              parentOptions={parentOptions}
+              formState={formState}
+              setFormState={setFormState}
+              selectedRoleIds={selectedRoleIds}
+              roleSortOrders={roleSortOrders}
+              submitting={submitting}
+              nameInputRef={nameInputRef}
+              superAdminRoleId={SUPER_ADMIN_ROLE_ID}
+              protectedSuperAdminMenuKeys={PROTECTED_SUPER_ADMIN_MENU_KEYS}
+              getNextSortOrder={getNextSortOrder}
+              onParentChange={(nextParent) => {
+                sortOrderTouchedRef.current = false;
+                roleOrderTouchedRef.current = new Set();
+                setFormState((prev) => {
+                  const suggested = !editingId
+                    ? suggestSlugAndRoute(menus, prev.name, nextParent)
+                    : null;
+                  return {
+                    ...prev,
+                    parentId: nextParent,
+                    sortOrder: editingId
+                      ? prev.sortOrder
+                      : getNextSortOrder(menus, nextParent),
+                    ...(suggested && prev.name.trim() ? suggested : {}),
+                  };
+                });
+              }}
+              onNameChange={(nextName) => {
+                setFormState((prev) => {
+                  if (editingId) return { ...prev, name: nextName };
+                  const suggested = suggestSlugAndRoute(menus, nextName, prev.parentId);
+                  return {
+                    ...prev,
+                    name: nextName,
+                    menuKey: suggested.menuKey,
+                    route: suggested.route,
+                  };
+                });
+              }}
+              onGlobalOrderChange={(nextOrder) => {
+                sortOrderTouchedRef.current = true;
+                setFormState((prev) => ({ ...prev, sortOrder: nextOrder }));
+                setRoleSortOrders((prev) => {
+                  const updated = { ...prev };
+                  for (const roleId of selectedRoleIds) {
+                    if (!roleOrderTouchedRef.current.has(roleId)) {
+                      updated[roleId] = nextOrder;
+                    }
+                  }
+                  return updated;
+                });
+              }}
+              onToggleRoleSelection={toggleRoleSelection}
+              onRoleOrderChange={handleRoleOrderChange}
+              onSubmit={handleSubmit}
+              onReset={() => resetForm(ROOT_PARENT_ID)}
+            />
+          </div>
+        )}
 
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-sm">
-            <thead>
-              <tr className="border-b border-stone-200 bg-[#F9F0E0]/60 text-xs font-semibold uppercase tracking-wider text-stone-600">
-                <th className="px-4 py-3">Order</th>
-                <th className="px-4 py-3">Label</th>
-                <th className="px-4 py-3">Level / Parent</th>
-                <th className="px-4 py-3">Path</th>
-                <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-stone-200">
-              {hierarchicalRows.map((item) => {
-                const isBusy = busyId === item.menuId;
-                const isActive = item.isActive !== false;
-                const isSubmenu = item.depth > 0;
+        <div className={showForm ? 'xl:col-span-8' : 'xl:col-span-12'}>
+          <div className="space-y-4">
+            <AlertMessage type={feedback?.type} message={feedback?.text} />
+            <AlertMessage type="error" message={error} />
 
-                return (
-                  <tr
-                    key={item.menuId}
-                    className={`hover:bg-[#FFF7EB]/70 ${
-                      isSubmenu ? 'bg-[#FFF7EB]/35' : ''
-                    }`}
-                  >
-                    <td className="px-4 py-3 text-stone-700">{item.order}</td>
-                    <td className="px-4 py-3 font-medium text-stone-900">
-                      <div
-                        className="flex items-center gap-2"
-                        style={{ paddingLeft: `${item.depth * 1.25}rem` }}
-                      >
-                        {isSubmenu && (
-                          <span
-                            aria-hidden="true"
-                            className="font-mono text-xs text-stone-400"
-                          >
-                            &#8627;
-                          </span>
-                        )}
-                        <span>{item.label}</span>
-                        {item.childCount > 0 && (
-                          <span className="rounded-full bg-[#F9F0E0] px-2 py-0.5 text-[11px] font-semibold text-stone-700">
-                            {item.childCount} sub
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-xs text-stone-600">
-                      {isSubmenu ? (
-                        <span className="inline-flex rounded-full border border-stone-200 bg-white px-2.5 py-0.5 font-medium text-stone-700">
-                          Under {item.parentLabel}
-                        </span>
-                      ) : (
-                        <span className="font-semibold text-stone-800">
-                          Main Menu
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      <code>{item.path}</code>
-                    </td>
-                    <td className="px-4 py-3">
-                      <span
-                        className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                          isActive
-                            ? 'border border-[#8e9760] bg-[#A2AB73]/30 text-stone-950'
-                            : 'bg-stone-200 text-stone-600'
-                        }`}
-                      >
-                        {isActive ? 'Active' : 'Hidden'}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="flex flex-wrap gap-2">
-                        {!item.parentId && (
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => startAddSubmenu(item)}
-                            className="rounded-md border border-[#8e9760] bg-[#A2AB73]/25 px-2.5 py-1 text-xs font-semibold text-stone-900 transition hover:bg-[#A2AB73] disabled:opacity-60"
-                          >
-                            + Submenu
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => handleToggleActive(item)}
-                          className={`rounded-md px-2.5 py-1 text-xs font-semibold transition disabled:opacity-60 ${theme.secondaryBtnClass}`}
-                        >
-                          {isActive ? 'Hide' : 'Show'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => startEdit(item)}
-                          className={`rounded-md px-2.5 py-1 text-xs font-semibold transition disabled:opacity-60 ${theme.secondaryBtnClass}`}
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => handleDelete(item)}
-                          className="rounded-md bg-red-600 px-2.5 py-1 text-xs font-semibold text-white transition hover:bg-red-700 disabled:opacity-60"
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-              {!loading && menus.length === 0 && (
-                <tr>
-                  <td colSpan="6" className="px-4 py-6 text-stone-500">
-                    No navigation links yet. Add one above or click{' '}
-                    <strong>Load Default Home Link</strong>.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+            <MenuCatalogueTable
+              loading={loading}
+              menus={menus}
+              filteredRows={filteredRows}
+              searchTerm={searchTerm}
+              onSearchChange={setSearchTerm}
+              onRefresh={loadMenus}
+              canViewMatrix={canViewMatrix}
+              activeRoles={activeRoles}
+              navPreviewRoleId={navPreviewRoleId}
+              onNavPreviewChange={setNavPreviewRoleId}
+              roleVisibilityByMenuId={roleVisibilityByMenuId}
+              busyId={busyId}
+              canCreate={canCreate}
+              canEdit={canEdit}
+              canDelete={canDelete}
+              isSuperAdmin={isSuperAdmin}
+              protectedDeleteMenuKeys={PROTECTED_DELETE_MENU_KEYS}
+              onAddSubmenu={startAddSubmenu}
+              onEdit={startEdit}
+              onToggleActive={handleToggleActive}
+              onDelete={handleDelete}
+            />
+          </div>
         </div>
       </div>
     </div>
+  );
+}
+
+export default function MenuManagement() {
+  return (
+    <PermissionGuard menuKey="administration.menus" permissionCode="view">
+      <MenuManagementContent />
+    </PermissionGuard>
   );
 }

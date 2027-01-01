@@ -15,20 +15,3 @@ export function loginAccount(credentials) {
     body: JSON.stringify(credentials),
   });
 }
-
-export function fetchCurrentUser(scope = 'user') {
-  return apiRequest('/api/auth/me', { authScope: scope });
-}
-
-export async function fetchRegisteredUsers() {
-  const payload = await apiRequest('/api/auth/users', { authScope: 'admin' });
-  return Array.isArray(payload.data) ? payload.data : [];
-}
-
-export function provisionAdminAccount(details) {
-  return apiRequest('/api/auth/users', {
-    method: 'POST',
-    authScope: 'admin',
-    body: JSON.stringify(details),
-  });
-}

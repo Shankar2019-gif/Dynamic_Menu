@@ -61,12 +61,39 @@ function validateMenuPayload(body, { isUpdate = false } = {}) {
   return null;
 }
 
+/** Portal ownership is strictly derived from the authenticated user's JWT role. */
+function getPortalFromRequest(req) {
+  return menuService.normalizePortal(req.user?.role);
+}
+
 export async function listMenus(req, res, next) {
   try {
     const activeOnly = req.query.activeOnly === 'true';
-    const menus = await menuService.getAllMenus({ activeOnly });
+
+    if (!req.user) {
+      if (!activeOnly) {
+        return res.status(401).json({
+          success: false,
+          message: 'Authentication required. Please login first.',
+        });
+      }
+      const storefrontMenus = await menuService.getAllMenus({
+        activeOnly: true,
+        portal: 'user',
+      });
+      return res.status(200).json({
+        success: true,
+        portal: 'user',
+        count: storefrontMenus.length,
+        data: storefrontMenus,
+      });
+    }
+
+    const portal = getPortalFromRequest(req);
+    const menus = await menuService.getAllMenus({ activeOnly, portal });
     return res.status(200).json({
       success: true,
+      portal,
       count: menus.length,
       data: menus,
     });
@@ -77,7 +104,8 @@ export async function listMenus(req, res, next) {
 
 export async function getMenu(req, res, next) {
   try {
-    const menu = await menuService.getMenuById(req.params.id);
+    const portal = getPortalFromRequest(req);
+    const menu = await menuService.getMenuById(req.params.id, portal);
     if (!menu) {
       return res.status(404).json({
         success: false,
@@ -86,6 +114,7 @@ export async function getMenu(req, res, next) {
     }
     return res.status(200).json({
       success: true,
+      portal,
       data: menu,
     });
   } catch (err) {
@@ -95,6 +124,7 @@ export async function getMenu(req, res, next) {
 
 export async function createMenu(req, res, next) {
   try {
+    const portal = getPortalFromRequest(req);
     const validationError = validateMenuPayload(req.body, { isUpdate: false });
     if (validationError) {
       return res.status(400).json({
@@ -103,9 +133,10 @@ export async function createMenu(req, res, next) {
       });
     }
 
-    const created = await menuService.createMenu(req.body);
+    const created = await menuService.createMenu(req.body, portal);
     return res.status(201).json({
       success: true,
+      portal,
       message: 'Menu item created successfully.',
       data: created,
     });
@@ -116,6 +147,7 @@ export async function createMenu(req, res, next) {
 
 export async function updateMenu(req, res, next) {
   try {
+    const portal = getPortalFromRequest(req);
     const validationError = validateMenuPayload(req.body, { isUpdate: true });
     if (validationError) {
       return res.status(400).json({
@@ -124,9 +156,10 @@ export async function updateMenu(req, res, next) {
       });
     }
 
-    const updated = await menuService.updateMenu(req.params.id, req.body);
+    const updated = await menuService.updateMenu(req.params.id, req.body, portal);
     return res.status(200).json({
       success: true,
+      portal,
       message: 'Menu item updated successfully.',
       data: updated,
     });
@@ -137,11 +170,14 @@ export async function updateMenu(req, res, next) {
 
 export async function deleteMenu(req, res, next) {
   try {
+    const portal = getPortalFromRequest(req);
     const { deleted, promotedCount } = await menuService.deleteMenu(
-      req.params.id
+      req.params.id,
+      portal
     );
     return res.status(200).json({
       success: true,
+      portal,
       message:
         promotedCount > 0
           ? `Menu item deleted and ${promotedCount} submenu(s) moved to top level.`

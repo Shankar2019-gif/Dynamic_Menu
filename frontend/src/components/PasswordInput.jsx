@@ -4,24 +4,38 @@ export default function PasswordInput({
   id,
   value,
   onChange,
+  onBlur,
   placeholder,
   required = false,
   minLength,
+  autoComplete,
+  leftIcon = null,
+  toggleVariant = 'icon',
   className = '',
+  ...rest
 }) {
   const [showPassword, setShowPassword] = useState(false);
+  const isTextToggle = toggleVariant === 'text';
 
   return (
     <div className="relative">
+      {leftIcon && (
+        <span className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3.5 text-slate-500">
+          {leftIcon}
+        </span>
+      )}
       <input
         id={id}
         type={showPassword ? 'text' : 'password'}
         required={required}
         minLength={minLength}
+        autoComplete={autoComplete}
         placeholder={placeholder}
         value={value}
         onChange={onChange}
-        className={`pr-10 ${className}`}
+        onBlur={onBlur}
+        className={`${leftIcon ? 'pl-10 ' : ''}${isTextToggle ? 'pr-16 ' : 'pr-10 '}${className}`}
+        {...rest}
       />
       <button
         type="button"
@@ -29,9 +43,15 @@ export default function PasswordInput({
         aria-label={showPassword ? 'Hide password' : 'Show password'}
         title={showPassword ? 'Hide password' : 'Show password'}
         aria-pressed={showPassword}
-        className="absolute inset-y-0 right-0 flex items-center px-3 text-slate-400 transition hover:text-slate-700"
+        className={
+          isTextToggle
+            ? 'absolute inset-y-0 right-0 flex items-center px-3.5 text-[11px] font-bold tracking-wider text-[#312E81] transition hover:text-[#252269]'
+            : 'absolute inset-y-0 right-0 flex items-center px-3 text-slate-400 transition hover:text-slate-700'
+        }
       >
-        {showPassword ? (
+        {isTextToggle ? (
+          showPassword ? 'HIDE' : 'SHOW'
+        ) : showPassword ? (
           <svg
             className="h-4 w-4"
             viewBox="0 0 24 24"

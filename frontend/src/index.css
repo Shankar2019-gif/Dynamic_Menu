@@ -1,11 +1,61 @@
 @import "tailwindcss";
 
+@keyframes epfoMarquee {
+  0% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
 @layer base {
+  html {
+    font-family: 'Poppins', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    scroll-behavior: smooth;
+  }
+
   body {
-    @apply bg-[#FFF7EB] text-stone-900 antialiased;
+    @apply bg-[#F4F6FC] text-[#212121] antialiased;
   }
 
   code {
-    @apply rounded bg-[#F9F0E0] px-1.5 py-0.5 font-mono text-[0.85em] text-stone-800;
+    @apply rounded bg-[#EEF0FA] px-1.5 py-0.5 font-mono text-[0.85em] text-[#312E81];
   }
+}
+
+/* Accessibility: EPFO-inspired high contrast mode */
+html.epfo-high-contrast body {
+  background-color: #0b0d17;
+  color: #f8fafc;
+}
+
+html.epfo-high-contrast .epfo-surface {
+  background-color: #111827 !important;
+  color: #f8fafc !important;
+  border-color: #facc15 !important;
+}
+
+html.epfo-high-contrast .epfo-muted {
+  color: #e2e8f0 !important;
+}
+
+html.epfo-high-contrast a:not(.epfo-keep-color) {
+  color: #fde047;
+}
+
+.epfo-marquee-track {
+  display: flex;
+  width: max-content;
+  animation: epfoMarquee 32s linear infinite;
+}
+
+.epfo-marquee-track:hover {
+  animation-play-state: paused;
+}
+
+.epfo-gradient-divider {
+  height: 2px;
+  width: 240px;
+  background: linear-gradient(90deg, #962982 0%, #312E81 55%, rgba(255, 255, 255, 0) 100%);
 }

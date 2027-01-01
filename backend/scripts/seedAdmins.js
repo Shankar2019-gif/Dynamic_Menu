@@ -9,7 +9,7 @@ async function run() {
   const results = await seedPrivilegedAccounts({ overwrite });
   const configured = getDefaultProvisionedAccounts();
 
-  console.log('Seeded Admin & Super Admin accounts in DynamoDB:');
+  console.log('Seeded Employee (user), Admin & Super Admin accounts in DynamoDB:');
   for (const item of results) {
     const match = configured.find(
       (acc) => acc.email.toLowerCase() === item.email

@@ -1,46 +1,44 @@
-import { Link, Route, Routes } from 'react-router-dom';
-import { AuthProvider } from './context/AuthContext.jsx';
-import AdminLayout from './layouts/AdminLayout.jsx';
-import UserLayout from './layouts/UserLayout.jsx';
-import AdminDashboard from './admin/AdminDashboard.jsx';
+import { Navigate, Route, Routes } from 'react-router-dom';
+import AuditLogsPage from './admin/AuditLogsPage.jsx';
 import MenuManagement from './admin/MenuManagement.jsx';
-import Dashboard from './pages/Dashboard.jsx';
-import Students from './pages/Students.jsx';
-import Reports from './pages/Reports.jsx';
-import DynamicFallbackPage from './pages/DynamicFallbackPage.jsx';
-
-function AdminNotFound() {
-  return (
-    <div className="rounded-2xl border border-stone-200 bg-white p-6 shadow-xs">
-      <h2 className="text-lg font-bold text-stone-900">Page Not Found</h2>
-      <p className="mt-2 text-sm text-stone-600">
-        The page you are looking for does not exist.
-      </p>
-      <Link
-        to="/admin"
-        className="mt-4 inline-flex rounded-xl border border-[#8e9760] bg-[#A2AB73] px-4 py-2 text-sm font-semibold text-stone-950 transition hover:bg-[#919a63]"
-      >
-        Back to Overview
-      </Link>
-    </div>
-  );
-}
+import PermissionManagement from './admin/PermissionManagement.jsx';
+import RoleManagement from './admin/RoleManagement.jsx';
+import UserManagement from './admin/UserManagement.jsx';
+import PortalDashboard from './components/PortalDashboard.jsx';
+import { AuthProvider } from './context/AuthContext.jsx';
+import PortalLayout from './layouts/PortalLayout.jsx';
+import DynamicPortalPage from './pages/DynamicPortalPage.jsx';
+import EpfoHomePage from './pages/EpfoHomePage.jsx';
+import LoginPage from './pages/LoginPage.jsx';
 
 export default function App() {
   return (
     <AuthProvider>
       <Routes>
-        <Route path="/admin" element={<AdminLayout />}>
-          <Route index element={<AdminDashboard />} />
-          <Route path="menus" element={<MenuManagement />} />
-          <Route path="*" element={<AdminNotFound />} />
+        <Route path="/" element={<EpfoHomePage />} />
+        <Route path="/login" element={<LoginPage />} />
+
+        {/* Protected RBAC ERP Workspace */}
+        <Route element={<PortalLayout />}>
+          <Route path="/dashboard" element={<PortalDashboard />} />
+          <Route path="/menus" element={<Navigate to="/admin/menus" replace />} />
+          <Route path="/admin/users" element={<UserManagement />} />
+          <Route path="/admin/roles" element={<RoleManagement />} />
+          <Route path="/admin/menus" element={<MenuManagement />} />
+          <Route path="/admin/permissions" element={<PermissionManagement />} />
+          <Route path="/admin/audit-logs" element={<AuditLogsPage />} />
+          <Route path="*" element={<DynamicPortalPage />} />
         </Route>
 
-        <Route path="/" element={<UserLayout />}>
-          <Route index element={<Dashboard />} />
-          <Route path="students" element={<Students />} />
-          <Route path="reports" element={<Reports />} />
-          <Route path="*" element={<DynamicFallbackPage />} />
+        {/* Legacy Super Admin bookmark convenience */}
+        <Route path="/superadmin" element={<PortalLayout defaultRoleHint="superadmin" />}>
+          <Route index element={<Navigate to="/dashboard" replace />} />
+          <Route path="users" element={<Navigate to="/admin/users" replace />} />
+          <Route path="roles" element={<Navigate to="/admin/roles" replace />} />
+          <Route path="menus" element={<Navigate to="/admin/menus" replace />} />
+          <Route path="permissions" element={<Navigate to="/admin/permissions" replace />} />
+          <Route path="audit-logs" element={<Navigate to="/admin/audit-logs" replace />} />
+          <Route path="*" element={<DynamicPortalPage />} />
         </Route>
       </Routes>
     </AuthProvider>

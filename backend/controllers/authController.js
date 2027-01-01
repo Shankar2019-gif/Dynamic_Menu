@@ -1,20 +1,13 @@
 import * as authService from '../services/authService.js';
+import { getUserEffectiveAccess } from '../services/rbacService.js';
 import { signAuthToken } from '../utils/authCrypto.js';
+import { EMAIL_REGEX, validateCredentials } from '../utils/validation.js';
 
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-function validateCredentials({ name, email, password }) {
-  if (typeof name !== 'string' || name.trim().length < 2) {
-    return 'Name must be at least 2 characters long.';
-  }
-  if (typeof email !== 'string' || !EMAIL_REGEX.test(email.trim())) {
-    return 'Please provide a valid email address.';
-  }
-  if (typeof password !== 'string' || password.length < 6) {
-    return 'Password must be at least 6 characters long.';
-  }
-  return null;
-}
+const PORTAL_ENTRY_LABELS = {
+  user: 'Employee Portal (/dashboard)',
+  admin: 'Admin Portal (/admin)',
+  superadmin: 'Super Admin Portal (/superadmin)',
+};
 
 /** Public self-registration: strictly creates a standard `user` account. */
 export async function register(req, res, next) {
@@ -30,21 +23,16 @@ export async function register(req, res, next) {
 
     const user = await authService.registerUser({ name, email, password });
     const token = signAuthToken(user);
+    const access = await getUserEffectiveAccess(user.userId);
 
     return res.status(201).json({
       success: true,
       message: 'User account registered successfully.',
       token,
       user,
+      roles: access.roles,
     });
   } catch (err) {
-    if (err?.code) {
-      return res.status(err.statusCode || 400).json({
-        success: false,
-        code: err.code,
-        message: err.message,
-      });
-    }
     return next(err);
   }
 }
@@ -82,20 +70,13 @@ export async function createPrivilegedUser(req, res, next) {
       data: created,
     });
   } catch (err) {
-    if (err?.code) {
-      return res.status(err.statusCode || 400).json({
-        success: false,
-        code: err.code,
-        message: err.message,
-      });
-    }
     return next(err);
   }
 }
 
 export async function login(req, res, next) {
   try {
-    const { email, password } = req.body || {};
+    const { email, password, portal } = req.body || {};
 
     if (typeof email !== 'string' || !EMAIL_REGEX.test(email.trim())) {
       return res.status(400).json({
@@ -111,40 +92,66 @@ export async function login(req, res, next) {
       });
     }
 
+    let expectedRole = null;
+    if (portal !== undefined && portal !== null && String(portal).trim() !== '') {
+      expectedRole = String(portal).trim().toLowerCase();
+      if (!authService.VALID_ROLES.includes(expectedRole)) {
+        return res.status(400).json({
+          success: false,
+          message: `Portal must be one of: ${authService.VALID_ROLES.join(', ')}.`,
+        });
+      }
+    }
+
     const user = await authService.loginUser({ email, password });
+
+    if (expectedRole && user.role !== expectedRole) {
+      const targetPortalLabel = PORTAL_ENTRY_LABELS[user.role] || user.role;
+      const attemptedPortalLabel =
+        PORTAL_ENTRY_LABELS[expectedRole] || expectedRole;
+      return res.status(403).json({
+        success: false,
+        code: 'ROLE_MISMATCH',
+        message: `This account has role "${user.role}" and cannot sign in to ${attemptedPortalLabel}. Use ${targetPortalLabel} instead.`,
+      });
+    }
+
     const token = signAuthToken(user);
+    const access = await getUserEffectiveAccess(user.userId);
 
     return res.status(200).json({
       success: true,
       message: 'Logged in successfully.',
       token,
       user,
+      roles: access.roles,
     });
   } catch (err) {
-    if (err?.code) {
-      return res.status(err.statusCode || 401).json({
-        success: false,
-        code: err.code,
-        message: err.message,
-      });
-    }
     return next(err);
   }
 }
 
 export async function getCurrentUser(req, res, next) {
   try {
-    const user = await authService.getUserByEmail(req.user.email);
-    if (!user) {
+    const access = await getUserEffectiveAccess(req.user.userId);
+    if (!access.user) {
       return res.status(401).json({
         success: false,
         message: 'User account no longer exists. Please register again.',
       });
     }
+    if (!access.active) {
+      return res.status(403).json({
+        success: false,
+        code: 'USER_INACTIVE',
+        message: 'This user account is inactive.',
+      });
+    }
 
     return res.status(200).json({
       success: true,
-      user,
+      user: access.user,
+      roles: access.roles,
     });
   } catch (err) {
     return next(err);

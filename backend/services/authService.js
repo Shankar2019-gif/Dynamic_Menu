@@ -1,21 +1,40 @@
 import { randomUUID } from 'node:crypto';
 import {
-  CreateTableCommand,
-  DescribeTableCommand,
-  waitUntilTableExists,
-} from '@aws-sdk/client-dynamodb';
-import { GetCommand, PutCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+} from '@aws-sdk/lib-dynamodb';
 import {
   docClient,
-  dynamoClient,
+  RBAC_INDEXES,
+  RBAC_TABLES,
   USERS_TABLE_NAME,
 } from '../config/dynamodb.js';
+import { ensureUsersTableAndIndex } from '../config/rbacSchema.js';
+import { LEGACY_ROLE_TO_RBAC_ROLE_ID } from '../data/rbacSeedData.js';
 import { hashPassword, verifyPassword } from '../utils/authCrypto.js';
+import { scanAllPages } from '../utils/dynamo.js';
+import { createHttpError } from '../utils/httpError.js';
 
 export const VALID_ROLES = ['user', 'admin', 'superadmin'];
 
 export function getDefaultProvisionedAccounts() {
   return [
+    {
+      name:
+        process.env.USER_NAME ||
+        process.env.EMPLOYEE_NAME ||
+        'Shiwansh Employee',
+      email:
+        process.env.USER_EMAIL ||
+        process.env.EMPLOYEE_EMAIL ||
+        'employee@shiwanshsolution.com',
+      password:
+        process.env.USER_PASSWORD ||
+        process.env.EMPLOYEE_PASSWORD ||
+        'Employee@123',
+      role: 'user',
+    },
     {
       name: process.env.ADMIN_NAME || 'Shiwansh Admin',
       email: process.env.ADMIN_EMAIL || 'admin@shiwanshsolution.com',
@@ -35,13 +54,6 @@ export function getDefaultProvisionedAccounts() {
 let tableReadyPromise = null;
 let defaultAdminsSeededPromise = null;
 
-function createHttpError(statusCode, message, extra = {}) {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  Object.assign(err, extra);
-  return err;
-}
-
 function attachTableContext(err) {
   if (err && typeof err === 'object' && !err.tableName) {
     err.tableName = USERS_TABLE_NAME;
@@ -57,68 +69,70 @@ export function sanitizeUser(item) {
     name: item.name,
     email: item.email,
     role: item.role,
+    status: item.status || 'ACTIVE',
+    authorizationVersion: Number(item.authorizationVersion || 1),
     createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
   };
 }
 
 /**
- * Ensure the DynamoDB users table (partition key: `email` String) exists.
- * If the IAM user lacks CreateTable/DescribeTable permission, falls through gracefully
- * so a manually provisioned table still works.
+ * Ensure the DynamoDB users table (partition key: `email` String) and `userId-index` GSI exist.
+ * Falls through gracefully if the IAM user lacks table management permissions.
  */
 export async function ensureUsersTableExists() {
   if (tableReadyPromise) return tableReadyPromise;
 
-  tableReadyPromise = (async () => {
-    try {
-      await dynamoClient.send(
-        new DescribeTableCommand({ TableName: USERS_TABLE_NAME })
-      );
-      return;
-    } catch (err) {
-      if (err?.name === 'AccessDeniedException') {
-        return;
-      }
-      if (err?.name !== 'ResourceNotFoundException') {
-        throw attachTableContext(err);
-      }
-    }
-
-    try {
-      await dynamoClient.send(
-        new CreateTableCommand({
-          TableName: USERS_TABLE_NAME,
-          AttributeDefinitions: [{ AttributeName: 'email', AttributeType: 'S' }],
-          KeySchema: [{ AttributeName: 'email', KeyType: 'HASH' }],
-          BillingMode: 'PAY_PER_REQUEST',
-        })
-      );
-      await waitUntilTableExists(
-        { client: dynamoClient, maxWaitTime: 30 },
-        { TableName: USERS_TABLE_NAME }
-      );
-    } catch (err) {
-      if (err?.name === 'ResourceInUseException') {
-        await waitUntilTableExists(
-          { client: dynamoClient, maxWaitTime: 30 },
-          { TableName: USERS_TABLE_NAME }
-        );
-        return;
-      }
-      if (err?.name === 'AccessDeniedException') {
-        return;
-      }
+  tableReadyPromise = ensureUsersTableAndIndex()
+    .then(() => undefined)
+    .catch((err) => {
+      tableReadyPromise = null;
       throw attachTableContext(err);
-    }
-  })().catch((err) => {
-    tableReadyPromise = null;
-    throw err;
-  });
+    });
 
   return tableReadyPromise;
 }
 
-async function createAccount({ name, email, password, role }) {
+async function ensureDefaultRbacRoleAssignment(
+  userId,
+  legacyRole,
+  assignedBy = 'system'
+) {
+  const roleId = LEGACY_ROLE_TO_RBAC_ROLE_ID[legacyRole] || 'role-employee';
+  try {
+    await docClient.send(
+      new PutCommand({
+        TableName: RBAC_TABLES.userRoles,
+        Item: {
+          userId,
+          roleId,
+          assignedBy,
+          assignedAt: new Date().toISOString(),
+          status: 'ACTIVE',
+        },
+        ConditionExpression:
+          'attribute_not_exists(userId) AND attribute_not_exists(roleId)',
+      })
+    );
+  } catch (err) {
+    const ignored = new Set([
+      'ConditionalCheckFailedException',
+      'ResourceNotFoundException',
+      'AccessDeniedException',
+    ]);
+    if (!ignored.has(err?.name)) {
+      throw err;
+    }
+  }
+}
+
+async function createAccount({
+  name,
+  email,
+  password,
+  role,
+  assignedBy = 'system',
+}) {
   await ensureUsersTableExists();
 
   const normalizedEmail = String(email).trim().toLowerCase();
@@ -131,6 +145,8 @@ async function createAccount({ name, email, password, role }) {
     name: String(name).trim(),
     passwordHash: hashPassword(password),
     role: normalizedRole,
+    status: 'ACTIVE',
+    authorizationVersion: 1,
     createdAt: now,
     updatedAt: now,
   };
@@ -142,6 +158,11 @@ async function createAccount({ name, email, password, role }) {
         Item: item,
         ConditionExpression: 'attribute_not_exists(email)',
       })
+    );
+    await ensureDefaultRbacRoleAssignment(
+      item.userId,
+      normalizedRole,
+      assignedBy
     );
     return sanitizeUser(item);
   } catch (err) {
@@ -158,11 +179,23 @@ async function createAccount({ name, email, password, role }) {
 
 /** Public self-registration is strictly limited to standard `user` accounts. */
 export async function registerUser({ name, email, password }) {
-  return createAccount({ name, email, password, role: 'user' });
+  return createAccount({
+    name,
+    email,
+    password,
+    role: 'user',
+    assignedBy: 'self-register',
+  });
 }
 
 /** Privileged account provisioning (used by seeders and Super Admin). */
-export async function provisionAccount({ name, email, password, role }) {
+export async function provisionAccount({
+  name,
+  email,
+  password,
+  role,
+  assignedBy = 'admin-provision',
+}) {
   const normalizedRole = String(role).trim().toLowerCase();
   if (!VALID_ROLES.includes(normalizedRole)) {
     throw createHttpError(
@@ -170,12 +203,18 @@ export async function provisionAccount({ name, email, password, role }) {
       `Role must be one of: ${VALID_ROLES.join(', ')}.`
     );
   }
-  return createAccount({ name, email, password, role: normalizedRole });
+  return createAccount({
+    name,
+    email,
+    password,
+    role: normalizedRole,
+    assignedBy,
+  });
 }
 
 /**
- * Ensure default Admin & Super Admin accounts exist in DynamoDB without overwriting
- * existing accounts. Pass `{ overwrite: true }` from CLI seeder to reset passwords/roles.
+ * Ensure default Employee (user), Admin, and Super Admin accounts exist in DynamoDB without
+ * overwriting existing accounts. Pass `{ overwrite: true }` from CLI seeder to reset credentials.
  */
 export async function seedPrivilegedAccounts({ overwrite = false } = {}) {
   await ensureUsersTableExists();
@@ -198,6 +237,8 @@ export async function seedPrivilegedAccounts({ overwrite = false } = {}) {
       name: account.name.trim(),
       passwordHash: hashPassword(account.password),
       role: account.role,
+      status: existing?.status || 'ACTIVE',
+      authorizationVersion: Number(existing?.authorizationVersion || 1),
       createdAt: existing?.createdAt || now,
       updatedAt: now,
     };
@@ -208,6 +249,7 @@ export async function seedPrivilegedAccounts({ overwrite = false } = {}) {
         Item: item,
       })
     );
+    await ensureDefaultRbacRoleAssignment(item.userId, account.role, 'system-seed');
     results.push({
       email: normalizedEmail,
       role: account.role,
@@ -261,7 +303,44 @@ export async function loginUser({ email, password }) {
     });
   }
 
+  if ((user.status || 'ACTIVE') !== 'ACTIVE') {
+    throw createHttpError(
+      403,
+      'This user account is inactive. Contact your Super Admin.',
+      { code: 'USER_INACTIVE' }
+    );
+  }
+
   return sanitizeUser(user);
+}
+
+export async function getUserById(userId) {
+  await ensureUsersTableExists();
+  if (!userId) return null;
+
+  try {
+    const response = await docClient.send(
+      new QueryCommand({
+        TableName: USERS_TABLE_NAME,
+        IndexName: RBAC_INDEXES.usersByUserId,
+        KeyConditionExpression: 'userId = :userId',
+        ExpressionAttributeValues: { ':userId': String(userId) },
+        Limit: 1,
+      })
+    );
+    return sanitizeUser(response.Items?.[0] ?? null);
+  } catch (err) {
+    // Fallback to filtered scan only if GSI is not yet available (e.g. restricted IAM).
+    if (err?.name === 'ValidationException') {
+      const matches = await scanAllPages({
+        TableName: USERS_TABLE_NAME,
+        FilterExpression: 'userId = :userId',
+        ExpressionAttributeValues: { ':userId': String(userId) },
+      });
+      return sanitizeUser(matches[0] ?? null);
+    }
+    throw attachTableContext(err);
+  }
 }
 
 export async function getUserByEmail(email) {
@@ -282,27 +361,14 @@ export async function getUserByEmail(email) {
 
 export async function listAllUsers() {
   await ensureUsersTableExists();
-  const items = [];
-  let exclusiveStartKey;
-
   try {
-    do {
-      const response = await docClient.send(
-        new ScanCommand({
-          TableName: USERS_TABLE_NAME,
-          ExclusiveStartKey: exclusiveStartKey,
-        })
+    const items = await scanAllPages({ TableName: USERS_TABLE_NAME });
+    return items
+      .map(sanitizeUser)
+      .sort((a, b) =>
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
       );
-      if (response.Items) {
-        items.push(...response.Items.map(sanitizeUser));
-      }
-      exclusiveStartKey = response.LastEvaluatedKey;
-    } while (exclusiveStartKey);
   } catch (err) {
     throw attachTableContext(err);
   }
-
-  return items.sort((a, b) =>
-    String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-  );
 }
